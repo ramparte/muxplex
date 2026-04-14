@@ -49,10 +49,12 @@ from muxplex.auth import (
 from muxplex.bells import apply_bell_clear_rule, process_bell_flags
 from muxplex.sessions import (
     enumerate_sessions,
+    enumerate_windows,
     get_session_list,
     get_snapshots,
     run_tmux,
     snapshot_all,
+    snapshot_all_windows,
     update_session_cache,
 )
 from muxplex.state import (
@@ -90,6 +92,7 @@ _log = logging.getLogger(__name__)
 _poll_task: asyncio.Task | None = None
 _federation_client: httpx.AsyncClient | None = None
 _settings_sync_counter: int = 0
+_window_metadata: dict[str, dict] = {}  # window key ("9:7") -> {session, window, name, windowName}
 
 
 # ---------------------------------------------------------------------------
@@ -171,14 +174,29 @@ async def _sync_settings_with_remotes(
 
 async def _run_poll_cycle() -> None:
     """Perform one full poll cycle, all operations executed under state_lock."""
-    global _settings_sync_counter
+    global _settings_sync_counter, _window_metadata
     async with state_lock:
-        # 1. Enumerate live tmux sessions
-        names = await enumerate_sessions()
+        # Read tile_mode from settings so it can be changed at runtime without restart
+        _settings = load_settings()
+        tile_mode = _settings.get("tile_mode", "session")
+
+        if tile_mode == "window":
+            # 1. Enumerate all windows across all sessions
+            windows = await enumerate_windows()
+            names = [w["key"] for w in windows]
+            _window_metadata = {w["key"]: w for w in windows}
+            # 2. Capture per-window snapshots
+            new_snapshots = await snapshot_all_windows(windows)
+        else:
+            # 1. Enumerate live tmux sessions (default / bkrabach mode)
+            names = await enumerate_sessions()
+            _window_metadata = {}
+            # 2. Capture pane snapshots
+            new_snapshots = await snapshot_all(names)
+
         name_set = set(names)
 
-        # 2. Capture pane snapshots and update in-memory snapshot cache
-        new_snapshots = await snapshot_all(names)
+        # Update in-memory snapshot cache
         update_session_cache(names, new_snapshots)
 
         # 3. Load current persisted state
@@ -504,7 +522,13 @@ async def patch_state(patch: StatePatch) -> dict:
 
 @app.get("/api/sessions")
 async def get_sessions() -> list[dict]:
-    """Return list of sessions with name, snapshot, and bell data."""
+    """Return list of sessions with name, snapshot, and bell data.
+
+    In window mode (tile_mode="window"), each entry also includes a
+    ``displayName`` field with the friendly label (e.g. "9/glaze").
+    The ``name`` field remains the opaque tile key ("9:7") used by all
+    mutating endpoints (connect, delete, bell).
+    """
     names = get_session_list()
     snapshots = get_snapshots()
     state = await read_state()
@@ -513,13 +537,16 @@ async def get_sessions() -> list[dict]:
     for name in names:
         session_state = state.get("sessions", {}).get(name, {})
         bell = session_state.get("bell", empty_bell())
-        result.append(
-            {
-                "name": name,
-                "snapshot": snapshots.get(name, ""),
-                "bell": bell,
-            }
-        )
+        entry: dict = {
+            "name": name,
+            "snapshot": snapshots.get(name, ""),
+            "bell": bell,
+        }
+        # Window mode: attach a human-readable display name so the UI can
+        # show "9/glaze" while still using "9:7" as the API key.
+        if name in _window_metadata:
+            entry["displayName"] = _window_metadata[name]["name"]
+        result.append(entry)
     return result
 
 
@@ -628,14 +655,33 @@ async def connect_session(name: str) -> dict:
 
     Returns {active_session: name, ttyd_port: 7682}.
     Raises HTTP 404 if *name* is not in the known session list (when non-empty).
+
+    Window mode: when *name* is a window key like "9:7", the session part ("9")
+    is extracted, the target window is pre-selected via ``tmux select-window``,
+    and ttyd is spawned attached to that session (which opens at the selected window).
     """
     known = get_session_list()
     if known and name not in known:
         raise HTTPException(status_code=404, detail=f"Session '{name}' not found")
 
-    _log.info("Connecting to session '%s'", name)
+    _log.warning("CONNECT: session='%s' — killing old ttyd", name)
     await kill_ttyd()
-    await spawn_ttyd(name)
+    _log.warning("CONNECT: session='%s' — spawning new ttyd", name)
+
+    if ":" in name:
+        # Window mode: "session:window" key (e.g. "9:7")
+        session_part, window_part = name.split(":", 1)
+        # Pre-select the window so ttyd opens on the right one
+        try:
+            await run_tmux("select-window", "-t", f"{session_part}:{window_part}")
+        except RuntimeError as exc:
+            _log.warning("select-window failed for %s: %s", name, exc)
+        await spawn_ttyd(session_part)
+    else:
+        # Session mode (default)
+        await spawn_ttyd(name)
+
+    _log.warning("CONNECT: session='%s' — ttyd spawned, returning", name)
 
     async with state_lock:
         state = load_state()
@@ -665,10 +711,13 @@ async def delete_current_session() -> dict:
 
 @app.delete("/api/sessions/{name}")
 async def delete_session(name: str) -> dict:
-    """Kill/destroy a tmux session using the delete_session_template from settings.
+    """Kill/destroy a tmux session (or window in window mode).
 
-    Reads delete_session_template, substitutes {name}, and runs it synchronously
-    (30s timeout) so the caller can rely on the session being gone on return.
+    Session mode: reads delete_session_template, substitutes {name}, runs it
+    synchronously (30s timeout).
+
+    Window mode: when *name* is a window key like "9:7", runs
+    ``tmux kill-window -t session:window`` instead of killing the whole session.
 
     Returns {ok: True, name: name}. Errors are logged as warnings — the endpoint
     always returns 200 so the UI can refresh and reflect the gone session.
@@ -678,6 +727,17 @@ async def delete_session(name: str) -> dict:
     known = get_session_list()
     if known and name not in known:
         raise HTTPException(status_code=404, detail=f"Session '{name}' not found")
+
+    if ":" in name:
+        # Window mode: kill the individual window, not the whole session
+        session_part, window_part = name.split(":", 1)
+        _log.info("Deleting window '%s' via kill-window", name)
+        try:
+            await run_tmux("kill-window", "-t", f"{session_part}:{window_part}")
+            _log.info("Window '%s' deleted successfully", name)
+        except RuntimeError as exc:
+            _log.warning("kill-window failed for '%s': %s", name, exc)
+        return {"ok": True, "name": name}
 
     settings = load_settings()
     command = settings.get(
@@ -941,8 +1001,12 @@ async def terminal_ws_proxy(websocket: WebSocket) -> None:
     then closed as soon as it couldn't reach the dead ttyd.
     """
     # Auth check before accepting — BaseHTTPMiddleware doesn't cover WebSocket scope
+    client_host = websocket.client.host if websocket.client else "unknown"
+    _log.warning("WS-PROXY: incoming from %s", client_host)
     if not await _ws_auth_check(websocket):
+        _log.warning("WS-PROXY: auth FAILED for %s", client_host)
         return
+    _log.warning("WS-PROXY: auth OK for %s", client_host)
 
     # Ensure ttyd is reachable BEFORE accepting the browser WS.
     # After a service restart ttyd is dead but clients reconnect immediately.
@@ -965,38 +1029,79 @@ async def terminal_ws_proxy(websocket: WebSocket) -> None:
             _log.warning("WS proxy: failed to auto-spawn ttyd: %s", exc)
 
     await websocket.accept(subprotocol="tty")
+    _log.warning("WS proxy: browser accepted, connecting to ttyd")
 
     ttyd_url = f"ws://localhost:{TTYD_PORT}/ws"
     try:
         async with websockets.connect(
             ttyd_url, subprotocols=[Subprotocol("tty")]
         ) as ttyd_ws:
+            _log.warning("WS proxy: connected to ttyd, relay active")
+            _msg_count = {"c2t": 0, "t2c": 0}
 
             async def client_to_ttyd() -> None:
                 try:
                     while True:
                         msg = await websocket.receive()
                         if msg.get("bytes"):
-                            await ttyd_ws.send(msg["bytes"])
+                            _msg_count["c2t"] += 1
+                            raw = msg["bytes"]
+                            if _msg_count["c2t"] <= 3:
+                                _log.info(
+                                    "WS c2t[%d]: %d bytes, first=%r",
+                                    _msg_count["c2t"], len(raw), raw[:40],
+                                )
+                            await ttyd_ws.send(raw)
                         elif msg.get("text"):
+                            _msg_count["c2t"] += 1
+                            if _msg_count["c2t"] <= 3:
+                                _log.info(
+                                    "WS c2t[%d]: text=%s",
+                                    _msg_count["c2t"], msg["text"][:80],
+                                )
                             await ttyd_ws.send(msg["text"])
                 except Exception as exc:
-                    _log.debug("ws relay closed (client_to_ttyd): %s", exc)
+                    _log.info(
+                        "ws relay closed (c2t): %s (sent %d msgs)",
+                        exc, _msg_count["c2t"],
+                    )
 
             async def ttyd_to_client() -> None:
                 try:
                     async for message in ttyd_ws:
+                        _msg_count["t2c"] += 1
                         if isinstance(message, bytes):
+                            if _msg_count["t2c"] <= 5:
+                                _log.info(
+                                    "WS t2c[%d]: %d bytes, type=0x%02x",
+                                    _msg_count["t2c"], len(message),
+                                    message[0] if message else 0,
+                                )
                             await websocket.send_bytes(message)
                         else:
+                            if _msg_count["t2c"] <= 5:
+                                _log.info(
+                                    "WS t2c[%d]: text=%s",
+                                    _msg_count["t2c"], message[:60],
+                                )
                             await websocket.send_text(message)
                 except Exception as exc:
-                    _log.debug("ws relay closed (ttyd_to_client): %s", exc)
+                    _log.info(
+                        "ws relay closed (t2c): %s (sent %d msgs)",
+                        exc, _msg_count["t2c"],
+                    )
 
             await asyncio.gather(client_to_ttyd(), ttyd_to_client())
     except Exception as exc:
-        _log.debug("ws proxy closed: %s", exc)
+        _log.warning("ws proxy closed: %s", exc)
     finally:
+        try:
+            _log.info(
+                "WS proxy: session ended (c2t=%d, t2c=%d)",
+                _msg_count["c2t"], _msg_count["t2c"],
+            )
+        except Exception:
+            _log.warning("WS proxy: session ended (no msg counts)")
         try:
             await websocket.close()
         except Exception:
@@ -1203,15 +1308,17 @@ async def federation_sessions(request: Request) -> list[dict]:
     for name in names:
         session_state = state.get("sessions", {}).get(name, {})
         bell = session_state.get("bell", empty_bell())
-        local_sessions.append(
-            {
-                "name": name,
-                "snapshot": snapshots.get(name, ""),
-                "bell": bell,
-                "deviceName": local_device_name,
-                "remoteId": None,
-            }
-        )
+        entry: dict = {
+            "name": name,
+            "snapshot": snapshots.get(name, ""),
+            "bell": bell,
+            "deviceName": local_device_name,
+            "remoteId": None,
+        }
+        # Window mode: attach a human-readable display name.
+        if name in _window_metadata:
+            entry["displayName"] = _window_metadata[name]["name"]
+        local_sessions.append(entry)
 
     if not remote_instances:
         return local_sessions

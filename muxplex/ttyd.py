@@ -16,11 +16,14 @@ Public API:
 """
 
 import asyncio
+import logging
 import os
 import signal
 import subprocess as _subprocess
 import time
 from pathlib import Path
+
+_log = logging.getLogger("muxplex.diag")
 
 # ---------------------------------------------------------------------------
 # Paths and constants
@@ -195,30 +198,45 @@ async def spawn_ttyd(session_name: str) -> asyncio.subprocess.Process:
     """
     global _active_process
 
+    _log.warning("DIAG spawn_ttyd called for session=%r", session_name)
+    _log.warning("DIAG spawn_ttyd env TMUX=%r TMUX_PANE=%r", os.environ.get("TMUX"), os.environ.get("TMUX_PANE"))
+
     # Final port-free guard — catches races where kill_ttyd() returned but
     # the old ttyd hasn't fully released the socket yet.
     if _kill_pids_on_port(TTYD_PORT, signal.SIGKILL):
+        _log.warning("DIAG spawn_ttyd: killed orphan on port %d", TTYD_PORT)
         await asyncio.sleep(0.3)
 
+    # Use "session_name:" so tmux unambiguously targets the SESSION, not a
+    # window index.  Bare numeric targets like "-t 1" resolve to *window 1 of
+    # the current session* when the server itself runs inside tmux.
+    cmd = ["ttyd", "-W", "-m", "3", "-p", str(TTYD_PORT), "tmux", "attach", "-t", f"{session_name}:"]
+    _log.warning("DIAG spawn_ttyd cmd: %s", " ".join(cmd))
+
     proc = await asyncio.create_subprocess_exec(
-        "ttyd",
-        "-W",
-        "-m",
-        "3",
-        "-p",
-        str(TTYD_PORT),
-        "tmux",
-        "attach",
-        "-t",
-        session_name,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
         start_new_session=True,  # detach from parent process group so ttyd survives independently
     )
+
+    _log.warning("DIAG spawn_ttyd pid=%d for session=%r", proc.pid, session_name)
 
     # Write PID file (create parent dirs if needed)
     TTYD_PID_DIR.mkdir(parents=True, exist_ok=True)
     TTYD_PID_PATH.write_text(str(proc.pid))
 
     _active_process = proc
+
+    # Check if ttyd is still alive after a short delay
+    await asyncio.sleep(1.0)
+    if proc.returncode is not None:
+        stdout_bytes, stderr_bytes = await proc.communicate()
+        _log.warning("DIAG spawn_ttyd DIED immediately rc=%d stdout=%r stderr=%r",
+                     proc.returncode,
+                     stdout_bytes.decode("utf-8", errors="replace")[:500],
+                     stderr_bytes.decode("utf-8", errors="replace")[:500])
+    else:
+        _log.warning("DIAG spawn_ttyd still alive after 1s, pid=%d", proc.pid)
+
     return proc

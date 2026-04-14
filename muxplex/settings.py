@@ -42,6 +42,7 @@ DEFAULT_SETTINGS: dict = {
     "activityIndicator": "both",
     "gridViewMode": "flat",
     "sidebarOpen": None,
+    "tile_mode": "session",
     "settings_updated_at": 0.0,
 }
 
@@ -58,6 +59,7 @@ SYNCABLE_KEYS: frozenset[str] = frozenset(
         "activityIndicator",
         "gridViewMode",
         "sidebarOpen",
+        "tile_mode",
         # Session behavior
         "sort_order",
         "hidden_sessions",
