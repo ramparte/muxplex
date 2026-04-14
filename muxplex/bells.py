@@ -42,7 +42,7 @@ async def poll_bell_flag(session_name: str) -> bool:
     """
     try:
         output = await run_tmux(
-            "display-message", "-t", session_name, "-p", "#{window_bell_flag}"
+            "display-message", "-t", f"{session_name}:", "-p", "#{window_bell_flag}"
         )
         return output.strip() == "1"
     except RuntimeError:

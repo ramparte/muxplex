@@ -422,6 +422,9 @@ function buildTileHTML(session, index, mobile) {
 
   const name = session.name || '';
   const escapedName = escapeHtml(name);
+  // In window mode, session.displayName holds the friendly label (e.g. "9/glaze").
+  // Fall back to name so session mode is unchanged.
+  const displayName = session.displayName || name;
   const timeStr = formatTimestamp(session.last_activity_at || null);
 
   // Device badge — shown inside tile-meta, before timestamp with · separator
@@ -446,9 +449,9 @@ function buildTileHTML(session, index, mobile) {
 
   const remoteIdAttr = session.remoteId != null ? ` data-remote-id="${escapeHtml(session.remoteId)}"` : '';
   return (
-    `<article class="${classes}" data-session="${escapedName}" data-session-key="${escapeHtml(session.sessionKey || name)}"${remoteIdAttr} tabindex="0" role="listitem" aria-label="${escapedName}">` +
+    `<article class="${classes}" data-session="${escapedName}" data-session-key="${escapeHtml(session.sessionKey || name)}"${remoteIdAttr} tabindex="0" role="listitem" aria-label="${escapeHtml(displayName)}">` +
     `<div class="tile-header">` +
-    `<span class="tile-name">${escapeHtml(name)}</span>` +
+    `<span class="tile-name">${escapeHtml(displayName)}</span>` +
     `<span class="tile-meta">${badgeHtml}${badgeHtml ? `<span class="tile-meta-sep">\xb7</span>` : ''}<span class="tile-time">${escapeHtml(timeStr)}</span></span>` +
     `</div>` +
     `<div class="tile-body"><pre>${ansiToHtml(lastLines)}</pre></div>` +
@@ -466,6 +469,8 @@ function buildTileHTML(session, index, mobile) {
 function buildSidebarHTML(session, currentSession) {
   const name = session.name || '';
   const escapedName = escapeHtml(name);
+  // In window mode, session.displayName holds the friendly label (e.g. "9/glaze").
+  const displayName = session.displayName || name;
   const isActive = name === currentSession;
 
   var ds = getDisplaySettings();
@@ -501,7 +506,7 @@ function buildSidebarHTML(session, currentSession) {
   return (
     `<article class="${classes}" data-session="${escapedName}" data-remote-id="${escapeHtml(session.remoteId != null ? session.remoteId : '')}" tabindex="0" role="listitem">` +
     `<div class="sidebar-item-header">` +
-    `<span class="sidebar-item-name">${escapedName}</span>` +
+    `<span class="sidebar-item-name">${escapeHtml(displayName)}</span>` +
     badgeHtml +
     `<button class="sidebar-delete" data-session="${escapedName}" aria-label="Kill session">&times;</button>` +
     `</div>` +
@@ -1667,8 +1672,19 @@ function openSettings() {
     _updateNotificationUI(statusEl, reqBtn, permission);
   }
 
+  // Populate tile mode from server settings (direct — no async needed)
+  const tileModeEl = $('setting-tile-mode');
+  if (tileModeEl && _serverSettings) {
+    tileModeEl.value = _serverSettings.tile_mode || 'session';
+  }
+
   // Populate Sessions tab from server settings
   loadServerSettings().then(function(ss) {
+    // tile_mode (async path — ensures freshest value after full load)
+    if (tileModeEl && ss) {
+      tileModeEl.value = ss.tile_mode || 'session';
+    }
+
     // Default session dropdown
     const defaultSessionEl = $('setting-default-session');
     if (defaultSessionEl) {
@@ -2276,6 +2292,16 @@ function bindStaticEventListeners() {
       saveGridViewMode(el.value);
       renderGrid(_currentSessions || []);
     }
+  });
+
+  on($('setting-tile-mode'), 'change', function() {
+    var el = $('setting-tile-mode');
+    if (!el) return;
+    var val = el.value;
+    if (_serverSettings) _serverSettings.tile_mode = val;
+    api('PATCH', '/api/settings', { tile_mode: val })
+      .then(function() { showToast('Tile mode saved — reload to apply'); })
+      .catch(function(err) { console.warn('[tile_mode] failed:', err); });
   });
 
 
